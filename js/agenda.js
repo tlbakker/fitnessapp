@@ -2,8 +2,20 @@
 // Een geplande training telt pas als gedaan wanneer er echt sets voor gelogd zijn.
 import * as db from './db.js';
 import { h, fill, todayISO, fmtDate, sortSessions, toast } from './ui.js';
-import { allTemplates } from './workouts.js';
+import { allTemplates, templateItems } from './workouts.js';
+import { buildTarget, prefillSets, schemeLabel, setLabel as goalSetLabel } from './schemes.js';
+import { fmt } from './calc.js';
 import { planDates, weekdayOf } from './planning.js';
+
+// Keuzes voor oplopende gewichten over een periode.
+export const PROGRESSIONS = [
+  { id: 'none', label: 'Niet: volg mijn laatste training', rate: 0 },
+  { id: 'w05', label: '0,5% per week', rate: 0.005, per: 'week' },
+  { id: 'w1', label: '1% per week', rate: 0.01, per: 'week' },
+  { id: 'w2', label: '2% per week', rate: 0.02, per: 'week' },
+  { id: 's05', label: '0,5% per training', rate: 0.005, per: 'session' },
+  { id: 's1', label: '1% per training', rate: 0.01, per: 'session' },
+];
 
 let month = null; // 'YYYY-MM'
 let selected = null; // 'YYYY-MM-DD'
@@ -175,6 +187,49 @@ export async function openPlanSheet(date, ctx, { templateId: preset = null, onDo
     h('option', { value: 'weekly', selected: weekly }, 'Wekelijks, over een periode'),
   );
   const repeatBox = h('div', { class: 'stack tight' });
+  // Oplopende gewichten: startpunt (1RM) per krachtoefening, en de stijging.
+  const oneRM = await ctx.oneRMs();
+  let progression = 'w1';
+  const bases = new Map();
+  const progBox = h('div', { class: 'stack tight' });
+  const strengthItems = (t) => (t ? templateItems(t).filter((i) => !['time', 'cardio'].includes(ctx.ex(i.exerciseId).metric)) : []);
+  const drawProg = () => {
+    const t = templates.find((x) => x.id === templateId);
+    const items = strengthItems(t);
+    const p = PROGRESSIONS.find((x) => x.id === progression);
+    fill(progBox, !weekly || !items.length ? [] : [
+      h('label', {}, h('span', { class: 'muted small' }, 'Gewicht laten oplopen'),
+        h('select', { onchange: (e) => { progression = e.target.value; drawProg(); } },
+          PROGRESSIONS.map((x) => h('option', { value: x.id, selected: x.id === progression }, x.label)))),
+      p.rate
+        ? [
+            h('p', { class: 'muted small flush' }, 'Startpunt per oefening (je 1RM nu). Het geplande gewicht stijgt elke ' + (p.per === 'week' ? 'week' : 'training') + ' een beetje en zakt nooit door een mindere dag. Haal je meer dan gepland, dan gaat de lijn vanaf daar verder.'),
+            items.map((it) => {
+              const exId = it.exerciseId;
+              if (!bases.has(exId)) bases.set(exId, oneRM(exId)?.e1rm ? Math.round(oneRM(exId).e1rm * 10) / 10 : null);
+              const target = buildTarget(it, t.form, { rng: () => 0.5 });
+              const hint = h('div', { class: 'muted small' });
+              const drawHint = () => {
+                const rows = prefillSets(target, bases.get(exId), 0.5);
+                hint.textContent = !rows.length ? '' : rows.some((r) => r.kg)
+                  ? `Eerste training: ${schemeLabel(rows.map((r) => goalSetLabel(r)))} met ${rows.map((r) => (r.kg ? fmt(r.kg) : '?')).join(' · ')} kg`
+                  : 'Nog geen 1RM: dan begint de lijn bij je eerste training.';
+              };
+              drawHint();
+              return h('div', { class: 'card stack tight' },
+                h('div', { class: 'row' },
+                  h('div', { class: 'grow strong small' }, ctx.ex(exId).name),
+                  h('label', { class: 'row base-1rm' }, h('span', { class: 'muted small' }, '1RM'),
+                    h('input', { type: 'number', inputmode: 'decimal', step: 'any', min: 0, value: bases.get(exId) ?? '', placeholder: 'kg',
+                      oninput: (e) => { bases.set(exId, Number(e.target.value) > 0 ? Number(e.target.value) : null); drawHint(); } })),
+                ),
+                hint,
+              );
+            }),
+          ]
+        : null,
+    ]);
+  };
   const summary = h('p', { class: 'muted small flush' });
   const dates = () => (weekly ? planDates(dateIn.value, [...days], weeksIn.value) : dateIn.value ? [dateIn.value] : []);
 
@@ -187,6 +242,7 @@ export async function openPlanSheet(date, ctx, { templateId: preset = null, onDo
         : `${d.length} trainingen, van ${fmtDate(d[0], { day: 'numeric', month: 'short' })} t/m ${fmtDate(d[d.length - 1], { day: 'numeric', month: 'short', year: 'numeric' })}.`;
   };
   const drawRepeat = () => {
+    drawProg();
     fill(repeatBox, weekly
       ? [
           h('div', {}, h('span', { class: 'muted small' }, 'Op'),
@@ -202,7 +258,7 @@ export async function openPlanSheet(date, ctx, { templateId: preset = null, onDo
   const draw = () =>
     fill(list,
       ...templates.map((t) =>
-        h('button', { class: 'picker-item' + (t.id === templateId ? ' chosen' : ''), type: 'button', onclick: () => { templateId = t.id; draw(); } },
+        h('button', { class: 'picker-item' + (t.id === templateId ? ' chosen' : ''), type: 'button', onclick: () => { templateId = t.id; bases.clear(); draw(); drawProg(); } },
           h('span', {}, t.name),
           h('span', { class: 'muted small' }, `${(t.items || t.exerciseIds).length === 1 ? '1 oefening' : `${(t.items || t.exerciseIds).length} oefeningen`}`),
         ),
@@ -220,14 +276,25 @@ export async function openPlanSheet(date, ctx, { templateId: preset = null, onDo
         h('label', {}, h('span', { class: 'muted small' }, weekly ? 'Vanaf' : 'Datum'), dateIn),
         h('label', {}, h('span', { class: 'muted small' }, 'Herhalen'), repeatSel),
         repeatBox,
+        progBox,
         summary,
         h('button', {
           class: 'btn primary',
           onclick: async () => {
             const d = dates();
             if (!templateId || !d.length) return;
+            const p = PROGRESSIONS.find((x) => x.id === progression);
+            let cycleId = null;
+            if (weekly && p.rate && strengthItems(templates.find((x) => x.id === templateId)).length) {
+              cycleId = db.newId();
+              await db.put('meta', {
+                key: `cycle:${cycleId}`, id: cycleId, userId: db.USER_ID, templateId,
+                start: d[0], rate: p.rate, per: p.per, base: Object.fromEntries([...bases].filter(([, v]) => v > 0)),
+                createdAt: new Date().toISOString(),
+              });
+            }
             for (const date of d) {
-              await db.put('plans', { id: db.newId(), userId: db.USER_ID, date, templateId, sessionId: null, note: '' });
+              await db.put('plans', { id: db.newId(), userId: db.USER_ID, date, templateId, sessionId: null, note: '', ...(cycleId ? { cycleId } : {}) });
             }
             close();
             toast(d.length > 1 ? `${d.length} trainingen gepland` : 'Training gepland');

@@ -58,3 +58,34 @@ test('planDates: geen dagen of weken geeft niets', () => {
   assert.deepEqual(planDates('2026-12-02', [], 4), []);
   assert.deepEqual(planDates('2026-12-02', [1], 0), []);
 });
+
+import { plannedOneRM } from '../js/planning.js';
+
+const cyc = { start: '2026-12-01', rate: 0.01, per: 'week' };
+
+test('geplande 1RM stijgt 1% per week vanaf het startpunt', () => {
+  assert.equal(plannedOneRM(cyc, 100, [], '2026-12-01'), 100);
+  assert.equal(Math.round(plannedOneRM(cyc, 100, [], '2026-12-08') * 100) / 100, 101);
+  assert.equal(Math.round(plannedOneRM(cyc, 100, [], '2026-12-29') * 1000) / 1000, Math.round(100 * 1.01 ** 4 * 1000) / 1000);
+});
+
+test('een slechte training verlaagt de planning niet', () => {
+  const anchors = [{ date: '2026-12-08', e1rm: 90 }];
+  assert.equal(Math.round(plannedOneRM(cyc, 100, anchors, '2026-12-15') * 100) / 100, Math.round(100 * 1.01 ** 2 * 100) / 100);
+});
+
+test('een goede training wordt het nieuwe vertrekpunt', () => {
+  const anchors = [{ date: '2026-12-08', e1rm: 110 }];
+  assert.equal(plannedOneRM(cyc, 100, anchors, '2026-12-10'), 110);
+  assert.equal(Math.round(plannedOneRM(cyc, 100, anchors, '2026-12-15') * 100) / 100, 111.1);
+});
+
+test('per training: stijgt per gelogde training', () => {
+  const c = { start: '2026-12-01', rate: 0.005, per: 'session' };
+  const a = [{ date: '2026-12-02', e1rm: 95 }, { date: '2026-12-04', e1rm: 96 }];
+  assert.equal(Math.round(plannedOneRM(c, 100, a, '2026-12-06', 2) * 1000) / 1000, Math.round(100 * 1.005 ** 2 * 1000) / 1000);
+});
+
+test('zonder startpunt en trainingen is er geen planning', () => {
+  assert.equal(plannedOneRM(cyc, null, [], '2026-12-08'), null);
+});

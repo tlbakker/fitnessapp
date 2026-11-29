@@ -27,3 +27,38 @@ export function planDates(start, weekdays, weeks) {
   }
   return out;
 }
+
+// ---------- Oplopende gewichten over een periode ----------
+//
+// Bij het inplannen van een periode leg je per oefening een startpunt vast (je 1RM op dat
+// moment). Het geplande 1RM stijgt daarna met een klein vast percentage per week (of per
+// training). Een slechte training verlaagt de planning nooit; een goede training (hoger dan
+// gepland) wordt een nieuw vertrekpunt waar de lijn vanaf verder stijgt.
+
+/** Hele dagen van a naar b (YYYY-MM-DD). */
+export function daysBetween(a, b) {
+  const t = (d) => { const [y, m, dd] = d.split('-').map(Number); return Date.UTC(y, m - 1, dd); };
+  return Math.round((t(b) - t(a)) / 86400000);
+}
+
+/**
+ * Gepland 1RM op `date` voor één oefening.
+ * cycle: { start, rate (bijv. 0.01), per: 'week' | 'session' }
+ * base: 1RM bij de start (of null), anchors: [{ date, e1rm }] = je beste set per training
+ * binnen de periode, oudste eerst. sessionsBefore: aantal trainingen in de periode vóór
+ * deze (alleen bij per 'session'). Geeft null als er nog niets bekend is.
+ */
+export function plannedOneRM(cycle, base, anchors = [], date, sessionsBefore = 0) {
+  const rate = Number(cycle.rate) || 0;
+  const steps = (from, idx) => (cycle.per === 'session' ? Math.max(0, sessionsBefore - idx) : Math.max(0, Math.floor(daysBetween(from, date) / 7)));
+  let best = null;
+  const consider = (e1rm, from, idx) => {
+    if (!(e1rm > 0) || from > date) return;
+    const v = e1rm * (1 + rate) ** steps(from, idx);
+    if (best == null || v > best) best = v;
+  };
+  // Het startpunt telt als "training 0"; elke gelogde training i telt vanaf de training erna.
+  consider(base, cycle.start, 0);
+  anchors.forEach((a, i) => consider(a.e1rm, a.date, i + 1));
+  return best;
+}

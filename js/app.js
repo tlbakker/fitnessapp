@@ -6,6 +6,7 @@ import { viewProgress } from './progress.js';
 import { viewWorkouts, viewWorkoutEdit, viewImport, workoutRow, allTemplates, getTemplate, templateItems, saveSessionAsWorkout, builderCard, addToDraft } from './workouts.js';
 import { buildTarget, readTarget, schemeLabel, setLabel as goalSetLabel } from './schemes.js';
 import { viewAgenda, plannedToday, openPlanSheet } from './agenda.js';
+import { plannedOneRM } from './planning.js';
 import { greeting } from './greeting.js';
 import { estimate1RM, startWeight, ageFrom, EXPERIENCE, STRENGTH_RATIOS } from './estimate.js';
 import { garminCard } from './garmin.js';
@@ -141,9 +142,14 @@ async function startSession(template, { planId } = {}) {
     const t = buildTarget(it, template?.form, { cardio: ex(it.exerciseId).metric === 'cardio' });
     if (t) targets[it.exerciseId] = t;
   }
+  // Hoort de planning bij een periode met oplopende gewichten? Dan ligt het 1RM per oefening vast.
+  const plan = planId ? await db.get('plans', planId) : null;
+  const cycle = plan?.cycleId ? await db.get('meta', `cycle:${plan.cycleId}`) : null;
+  if (cycle) await applyCycle(cycle, targets, todayISO());
   const s = {
     id: db.newId(),
     userId: db.USER_ID,
+    cycleId: cycle?.id ?? null,
     date: todayISO(),
     startedAt: new Date().toISOString(),
     finishedAt: null,
@@ -154,12 +160,29 @@ async function startSession(template, { planId } = {}) {
     planId: planId ?? null,
   };
   await db.put('sessions', s);
-  if (planId) {
-    const plan = await db.get('plans', planId);
-    if (plan) await db.put('plans', { ...plan, sessionId: s.id });
-  }
+  if (plan) await db.put('plans', { ...plan, sessionId: s.id });
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
   location.hash = `#/sessie/${s.id}`;
+}
+
+/**
+ * Zet het geplande 1RM (oplopende lijn, nooit lager dan gepland) in de doelen van een
+ * training. Ankers zijn je beste sets in eerdere trainingen van dezelfde periode.
+ */
+async function applyCycle(cycle, targets, date) {
+  const sessions = (await db.getAll('sessions'))
+    .filter((x) => x.cycleId === cycle.id && x.date <= date)
+    .sort((a, b) => (a.date + a.startedAt).localeCompare(b.date + b.startedAt));
+  const allSets = await db.getAll('sets');
+  const logged = sessions.filter((x) => allSets.some((y) => y.sessionId === x.id && y.reps));
+  for (const [exId, t] of Object.entries(targets)) {
+    if (['time', 'cardio'].includes(ex(exId).metric) || t.cardio) continue;
+    const anchors = logged
+      .map((x) => ({ date: x.date, e1rm: bestSet(allSets.filter((y) => y.sessionId === x.id && y.exerciseId === exId))?.e1rm }))
+      .filter((a) => a.e1rm > 0);
+    const v = plannedOneRM(cycle, cycle.base?.[exId] ?? null, anchors, date, logged.length);
+    if (v) t.e1rm = Math.round(v * 10) / 10;
+  }
 }
 
 async function viewTraining() {
@@ -425,8 +448,9 @@ function exerciseCard(session, exId, sessionSets, allSets, allSessions, saveSess
   const target = readTarget(session.targets?.[exId]);
   const goal = target?.sets ?? [];
   // Nog nooit gedaan? Dan een voorzichtige schatting uit je profiel (geslacht, leeftijd, gewicht).
-  const guessed = !isTime && !prevBest && body.complete ? estimate1RM(exId, body.profile, body.bodyweight) : null;
-  const base1RM = prevBest?.e1rm || guessed;
+  const planned = !isTime && target?.e1rm > 0 ? target.e1rm : null;
+  const guessed = !isTime && !planned && !prevBest && body.complete ? estimate1RM(exId, body.profile, body.bodyweight) : null;
+  const base1RM = planned || prevBest?.e1rm || guessed;
   const step = guessed && !prevBest ? 2.5 : 0.5;
   const suggestFor = (load, pct = 1) => (!isTime && base1RM && load ? roundTo(weightForReps(base1RM, load) * pct, step) : null);
   const startKg = guessed ? startWeight(exId, body.profile, body.bodyweight) : null;
@@ -481,7 +505,9 @@ function exerciseCard(session, exId, sessionSets, allSets, allSessions, saveSess
 
     let updateTotal = () => {};
   const no1RM = isTime ? null : h('div', { class: 'muted' }, 'Nog geen 1RM bekend voor deze oefening: kies zelf een gewicht, de volgende keer rekent de app het uit.');
-  const guessNote = guessed ? ' Geschat uit je profiel, want je hebt deze oefening nog niet gelogd.' : '';
+  const guessNote = planned
+    ? ` Volgens je oplopende schema (gepland 1RM ≈ ${fmt(planned)} kg): een mindere vorige keer verlaagt dit niet.`
+    : guessed ? ' Geschat uit je profiel, want je hebt deze oefening nog niet gelogd.' : '';
   if (!goal.length && !target?.total && !isTime && !prevBest && STRENGTH_RATIOS[exId]) {
     targetLine = startKg
       ? h('div', { class: 'small target-line' },
