@@ -3,9 +3,9 @@ import { epley1RM, bestSet, volume, fmt, weightForReps, roundTo, REP_TARGETS } f
 import * as db from './db.js';
 import { h, fill, todayISO, fmtDate, setLabel, sortSessions, toast } from './ui.js';
 import { viewProgress } from './progress.js';
-import { viewWorkouts, viewWorkoutEdit, viewImport, workoutRow, allTemplates, getTemplate, templateItems, saveSessionAsWorkout } from './workouts.js';
+import { viewWorkouts, viewWorkoutEdit, viewImport, workoutRow, allTemplates, getTemplate, templateItems, saveSessionAsWorkout, builderCard, addToDraft } from './workouts.js';
 import { buildTarget, readTarget, schemeLabel, setLabel as goalSetLabel } from './schemes.js';
-import { viewAgenda, plannedToday } from './agenda.js';
+import { viewAgenda, plannedToday, openPlanSheet } from './agenda.js';
 import { greeting } from './greeting.js';
 import { estimate1RM, startWeight, ageFrom, EXPERIENCE, STRENGTH_RATIOS } from './estimate.js';
 import { garminCard } from './garmin.js';
@@ -52,7 +52,39 @@ async function recentExerciseIds(limit = 12) {
 // ---------- router ----------
 
 /** Gedeelde functies voor de schermen in andere modules. */
-const ctx = () => ({ ex, allExercises, setTitle, render, openPicker, startSession, sessionRow, reloadExercises: loadExercises });
+const ctx = () => ({
+  ex, allExercises, setTitle, render, openPicker, startSession, sessionRow, oneRMs,
+  reloadExercises: loadExercises,
+  openPlanSheet: (date, opts) => openPlanSheet(date, ctx(), opts),
+});
+
+/**
+ * Je huidige 1RM per oefening, om gewichten mee in te vullen: de beste set uit de laatste
+ * training met die oefening, anders een voorzichtige schatting uit je profiel.
+ * Geeft een functie exId → { e1rm, source: 'log' | 'profile', date? } | null.
+ */
+async function oneRMs() {
+  const sessions = sortSessions(await db.getAll('sessions'));
+  const bySession = new Map();
+  for (const x of await db.getAll('sets')) {
+    if (!bySession.has(x.sessionId)) bySession.set(x.sessionId, []);
+    bySession.get(x.sessionId).push(x);
+  }
+  const logged = new Map();
+  for (const s of sessions) {
+    for (const exId of s.exerciseIds) {
+      if (logged.has(exId)) continue;
+      const b = bestSet((bySession.get(s.id) || []).filter((x) => x.exerciseId === exId));
+      if (b) logged.set(exId, { e1rm: b.e1rm, source: 'log', date: s.date });
+    }
+  }
+  const body = await bodyProfile();
+  return (exId) => {
+    if (logged.has(exId)) return logged.get(exId);
+    const g = body.complete ? estimate1RM(exId, body.profile, body.bodyweight) : null;
+    return g ? { e1rm: g, source: 'profile' } : null;
+  };
+}
 
 const routes = [
   [/^#?\/?$/, viewTraining],
@@ -76,7 +108,7 @@ async function render() {
       const tab = hash.split('/')[1] || 'training';
       document.querySelectorAll('nav a').forEach((a) => {
         const t = a.getAttribute('href').split('/')[1];
-        const alias = { sessie: 'training', workouts: 'training', workout: 'training', oefening: 'oefeningen', geschiedenis: 'agenda' };
+        const alias = { sessie: 'training', workouts: 'training', workout: 'oefeningen', oefening: 'oefeningen', geschiedenis: 'agenda' };
         const active = t === (alias[tab] || tab);
         a.classList.toggle('active', active);
       });
@@ -398,7 +430,7 @@ function exerciseCard(session, exId, sessionSets, allSets, allSessions, saveSess
   const step = guessed && !prevBest ? 2.5 : 0.5;
   const suggestFor = (load, pct = 1) => (!isTime && base1RM && load ? roundTo(weightForReps(base1RM, load) * pct, step) : null);
   const startKg = guessed ? startWeight(exId, body.profile, body.bodyweight) : null;
-  const kgForSet = (g) => suggestFor(g.load ?? g.reps, g.pct ?? 1);
+  const kgForSet = (g) => (g.kg > 0 ? g.kg : suggestFor(g.load ?? g.reps, g.pct ?? 1));
 
   const addSet = async () => {
     const last = sets[sets.length - 1];
@@ -697,9 +729,18 @@ async function viewExercises() {
     else if (exGroup !== 'all') items = items.filter((e) => e.group === exGroup);
     fill(list, 
       ...items.map((e) =>
-        h('a', { class: 'card row link', href: `#/oefening/${encodeURIComponent(e.id)}` },
-          h('div', { class: 'grow' }, h('div', {}, e.name), h('div', { class: 'muted small' }, `${groupLabel(e.group)} · ${EQUIPMENT[e.equipment] || ''}`)),
-          used.has(e.id) ? h('span', { class: 'pill' }, '✓') : null,
+        h('div', { class: 'card row ex-row' },
+          h('a', { class: 'grow link', href: `#/oefening/${encodeURIComponent(e.id)}` }, h('div', {}, e.name, used.has(e.id) ? h('span', { class: 'pill' }, '✓') : null), h('div', { class: 'muted small' }, `${groupLabel(e.group)} · ${EQUIPMENT[e.equipment] || ''}`)),
+          h('button', {
+            class: 'icon add',
+            'aria-label': `${e.name} aan de workout toevoegen`,
+            title: 'Aan de workout toevoegen',
+            onclick: async () => {
+              await addToDraft(e.id);
+              toast(`${e.name} toegevoegd aan je workout`);
+              await redrawBuilder();
+            },
+          }, '＋'),
         ),
       ),
       items.length ? null : h('p', { class: 'muted center' }, 'Niets gevonden.'),
@@ -707,7 +748,14 @@ async function viewExercises() {
   }
   draw();
 
+  const builderSlot = h('div');
+  const redrawBuilder = async () => fill(builderSlot, await builderCard(ctx()));
+  await redrawBuilder();
+
   return h('div', { class: 'stack' },
+    builderSlot,
+    h('h2', {}, 'Oefeningen'),
+    h('p', { class: 'muted small flush' }, 'Tik op ＋ om een oefening aan je workout toe te voegen, of op de naam voor je geschiedenis en werkgewichten.'),
     h('input', { type: 'search', placeholder: 'Zoek oefening…', value: exQuery, oninput: (e) => { exQuery = e.target.value; draw(); } }),
     chips,
     h('button', { class: 'btn ghost', onclick: () => openCustomExercise('', (id) => (location.hash = `#/oefening/${encodeURIComponent(id)}`)) }, '+ Eigen oefening aanmaken'),
@@ -939,7 +987,7 @@ async function viewMore() {
 }
 
 // Moet gelijk zijn aan VERSION in sw.js.
-const APP_VERSION = 'v8';
+const APP_VERSION = 'v9';
 let reloading = false;
 
 /** Noodknop: gooi de app-cache weg en laad alles opnieuw. Je gegevens blijven staan. */

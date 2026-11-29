@@ -1,6 +1,6 @@
 // Service worker: maakt de app offline bruikbaar. Verhoog VERSION bij elke release,
 // dan halen telefoons de nieuwe bestanden op.
-const VERSION = 'v8';
+const VERSION = 'v9';
 const CACHE = `fitness-${VERSION}`;
 const FILES = [
   './',
@@ -20,6 +20,7 @@ const FILES = [
   './js/estimate.js',
   './js/fit.js',
   './js/garmin.js',
+  './js/planning.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',

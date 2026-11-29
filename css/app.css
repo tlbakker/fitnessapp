@@ -282,3 +282,14 @@ a.btn.small { display: inline-block; }
 .hr-stats b { font-size: 1.3rem; }
 .hr-chart { width: 100%; height: 70px; display: block; }
 .garmin details p { margin: 6px 0; }
+
+/* Workout bouwen */
+.builder select { font-weight: 500; }
+table.sets.plan { margin: 4px 0 0; }
+table.sets.plan td:nth-child(2), table.sets.plan td:last-child { width: 45%; }
+table.sets.plan input.own { outline: 1.5px solid var(--accent); outline-offset: -1.5px; }
+.set-target-btns.row { gap: 6px; flex-wrap: wrap; }
+.ex-row { gap: 8px; }
+.ex-row .link { color: inherit; text-decoration: none; }
+.ex-row .pill { margin-left: 6px; }
+.icon.add { font-size: 1.3rem; color: var(--accent); }

@@ -3,6 +3,7 @@
 import * as db from './db.js';
 import { h, fill, todayISO, fmtDate, sortSessions, toast } from './ui.js';
 import { allTemplates } from './workouts.js';
+import { planDates, weekdayOf } from './planning.js';
 
 let month = null; // 'YYYY-MM'
 let selected = null; // 'YYYY-MM-DD'
@@ -10,11 +11,6 @@ let selected = null; // 'YYYY-MM-DD'
 const pad = (n) => String(n).padStart(2, '0');
 const iso = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
 
-function addDays(isoDate, days) {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
-}
 
 /**
  * Status van een planning: 'done' (gelogd), 'missed' (datum voorbij, niet gelogd) of 'planned'.
@@ -161,18 +157,50 @@ export async function viewAgenda(ctx) {
   );
 }
 
-async function openPlanSheet(date, ctx) {
+/**
+ * Een workout inplannen: eenmalig, of wekelijks op gekozen dagen voor een aantal weken.
+ * opts.templateId kiest de workout vooraf (dan zie je alleen die), opts.onDone na het plannen.
+ */
+export async function openPlanSheet(date, ctx, { templateId: preset = null, onDone = null } = {}) {
   const templates = await allTemplates();
   const close = () => overlay.remove();
-  let templateId = templates[0]?.id;
-  const dateIn = h('input', { type: 'date', value: date });
-  const repeatSel = h('select', {},
-    h('option', { value: '1' }, 'Eenmalig'),
-    [4, 8, 12].map((n) => h('option', { value: String(n) }, `Wekelijks, ${n} weken`)),
+  let templateId = preset ?? templates[0]?.id;
+  const start = date || todayISO();
+  const days = new Set([weekdayOf(start)]);
+  let weekly = !!preset;
+  const dateIn = h('input', { type: 'date', value: start, onchange: () => { if (days.size === 1) { days.clear(); days.add(weekdayOf(dateIn.value)); } drawRepeat(); } });
+  const weeksIn = h('input', { type: 'number', inputmode: 'numeric', min: 1, max: 52, step: 1, value: 8, oninput: () => drawSummary() });
+  const repeatSel = h('select', { onchange: (e) => { weekly = e.target.value === 'weekly'; drawRepeat(); } },
+    h('option', { value: 'once', selected: !weekly }, 'Eenmalig'),
+    h('option', { value: 'weekly', selected: weekly }, 'Wekelijks, over een periode'),
   );
+  const repeatBox = h('div', { class: 'stack tight' });
+  const summary = h('p', { class: 'muted small flush' });
+  const dates = () => (weekly ? planDates(dateIn.value, [...days], weeksIn.value) : dateIn.value ? [dateIn.value] : []);
+
+  const drawSummary = () => {
+    const d = dates();
+    summary.textContent = !d.length
+      ? 'Kies minstens één dag.'
+      : d.length === 1
+        ? `1 training op ${fmtDate(d[0], { weekday: 'long', day: 'numeric', month: 'long' })}.`
+        : `${d.length} trainingen, van ${fmtDate(d[0], { day: 'numeric', month: 'short' })} t/m ${fmtDate(d[d.length - 1], { day: 'numeric', month: 'short', year: 'numeric' })}.`;
+  };
+  const drawRepeat = () => {
+    fill(repeatBox, weekly
+      ? [
+          h('div', {}, h('span', { class: 'muted small' }, 'Op'),
+            h('div', { class: 'chips' }, ['ma', 'di', 'wo', 'do', 'vr', 'za', 'zo'].map((label, d) =>
+              h('button', { class: 'chip' + (days.has(d) ? ' active' : ''), type: 'button', 'aria-pressed': String(days.has(d)), onclick: () => { days.has(d) ? days.delete(d) : days.add(d); drawRepeat(); } }, label)))),
+          h('label', {}, h('span', { class: 'muted small' }, 'Aantal weken'), weeksIn),
+        ]
+      : []);
+    drawSummary();
+  };
+
   const list = h('div', { class: 'stack tight' });
   const draw = () =>
-    fill(list, 
+    fill(list,
       ...templates.map((t) =>
         h('button', { class: 'picker-item' + (t.id === templateId ? ' chosen' : ''), type: 'button', onclick: () => { templateId = t.id; draw(); } },
           h('span', {}, t.name),
@@ -181,33 +209,30 @@ async function openPlanSheet(date, ctx) {
       ),
     );
   draw();
+  drawRepeat();
+  const chosen = templates.find((t) => t.id === preset);
 
   const overlay = h('div', { class: 'overlay' },
     h('div', { class: 'sheet' },
-      h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Workout plannen'), h('button', { class: 'icon', onclick: close, 'aria-label': 'Sluiten' }, '✕')),
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, chosen ? `"${chosen.name}" inplannen` : 'Workout plannen'), h('button', { class: 'icon', onclick: close, 'aria-label': 'Sluiten' }, '✕')),
       h('div', { class: 'sheet-scroll stack' },
-        templates.length > 1 ? null : h('p', { class: 'muted small flush' }, 'Maak eerst een eigen workout via Training → Workouts beheren.'),
-        list,
-        h('label', {}, h('span', { class: 'muted small' }, 'Datum'), dateIn),
+        chosen ? null : list,
+        h('label', {}, h('span', { class: 'muted small' }, weekly ? 'Vanaf' : 'Datum'), dateIn),
         h('label', {}, h('span', { class: 'muted small' }, 'Herhalen'), repeatSel),
+        repeatBox,
+        summary,
         h('button', {
           class: 'btn primary',
           onclick: async () => {
-            if (!templateId || !dateIn.value) return;
-            const n = Number(repeatSel.value);
-            for (let i = 0; i < n; i++) {
-              await db.put('plans', {
-                id: db.newId(),
-                userId: db.USER_ID,
-                date: addDays(dateIn.value, i * 7),
-                templateId,
-                sessionId: null,
-                note: '',
-              });
+            const d = dates();
+            if (!templateId || !d.length) return;
+            for (const date of d) {
+              await db.put('plans', { id: db.newId(), userId: db.USER_ID, date, templateId, sessionId: null, note: '' });
             }
             close();
-            toast(n > 1 ? `${n} trainingen gepland` : 'Training gepland');
-            ctx.render();
+            toast(d.length > 1 ? `${d.length} trainingen gepland` : 'Training gepland');
+            if (onDone) onDone();
+            else ctx.render();
           },
         }, 'Plannen'),
       ),
@@ -215,4 +240,3 @@ async function openPlanSheet(date, ctx) {
   );
   document.body.append(overlay);
 }
-

@@ -8,6 +8,8 @@
 // Een workout heeft een standaardvorm ({ form }) en per oefening optioneel een afwijkende
 // vorm of eigen reps: items: [{ exerciseId, form?, reps? }].
 
+import { weightForReps, roundTo } from './calc.js';
+
 const sets = (...reps) => ({ sets: reps.map((r) => ({ reps: r, load: r })) });
 const pick = (rng, lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
 
@@ -128,8 +130,21 @@ export function formFits(id, cardio = null) {
   return cardio == null || !!f.cardio === cardio;
 }
 
-/** Zet een workout-item (ook oude formaten) om naar { exerciseId, form, reps }. */
+/** Eigen gewichten per set (null = automatisch uit je 1RM), alleen als er echt iets staat. */
+function cleanKg(kg) {
+  if (!Array.isArray(kg)) return null;
+  const out = kg.map((x) => (Number(x) > 0 ? Number(x) : null));
+  return out.some((x) => x) ? out : null;
+}
+
+/** Zet een workout-item (ook oude formaten) om naar { exerciseId, form, reps, kg? }. */
 export function normalizeItem(item, workoutForm = null, cardio = null) {
+  const kg = cardio === true ? null : cleanKg(item.kg);
+  const it = normalizeItemBase(item, workoutForm, cardio);
+  return kg ? { ...it, kg } : it;
+}
+
+function normalizeItemBase(item, workoutForm, cardio) {
   const exerciseId = item.exerciseId;
   if (cardio === true) {
     const form = [item.form, workoutForm].find((f) => f && formFits(f, true));
@@ -155,13 +170,36 @@ export function normalizeItem(item, workoutForm = null, cardio = null) {
  */
 export function buildTarget(item, workoutForm = null, { rng = Math.random, cardio = null } = {}) {
   const it = normalizeItem(item, workoutForm, cardio);
+  const withKg = (t) => {
+    if (it.kg && t.sets?.length && !t.total) t.sets = t.sets.map((x, i) => (it.kg[i] ? { ...x, kg: it.kg[i] } : x));
+    return t;
+  };
   if (it.form === CUSTOM) {
-    return { form: CUSTOM, label: schemeLabel(it.reps), sets: it.reps.map((r) => ({ reps: r, load: r })) };
+    return withKg({ form: CUSTOM, label: schemeLabel(it.reps), sets: it.reps.map((r) => ({ reps: r, load: r })) });
   }
   const f = formById(it.form);
   if (!f) return null;
   const t = f.build(rng);
-  return { form: f.id, label: f.name, ...t };
+  return withKg({ form: f.id, label: f.name, ...t });
+}
+
+/**
+ * Gewicht dat bij een set uit een doel hoort: je eigen gewicht als je dat in de workout hebt
+ * gezet (kg), anders teruggerekend uit je (geschatte) 1RM via de load (xRM) en eventueel pct.
+ */
+export function autoKg(set, e1rm, step = 0.5) {
+  const load = set.load ?? set.reps;
+  if (!(e1rm > 0) || !(load > 0)) return null;
+  return Math.max(step, roundTo(weightForReps(e1rm, load) * (set.pct ?? 1), step));
+}
+
+/** Per set van een doel: reps, het automatische gewicht en het gewicht dat geldt. */
+export function prefillSets(target, e1rm, step = 0.5) {
+  if (!target?.sets?.length || target.total) return [];
+  return target.sets.map((s) => {
+    const auto = autoKg(s, e1rm, step);
+    return { reps: s.reps ?? null, amrap: !!s.amrap, load: s.load ?? s.reps, auto, kg: s.kg > 0 ? s.kg : auto, own: s.kg > 0 };
+  });
 }
 
 /** Doel uit een training lezen, ook van oudere trainingen ({ reps: [] } of { sets, reps }). */
