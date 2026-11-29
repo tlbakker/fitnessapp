@@ -2,9 +2,10 @@
 // Workouts zijn deelbaar via een link of bestand; gewichten gaan nooit mee, die rekent
 // ieders app zelf uit de eigen geschatte 1RM.
 import * as db from './db.js';
-import { h, fill, toast, todayISO } from './ui.js';
+import { h, fill, toast, todayISO, fmtDate } from './ui.js';
+import { fmt } from './calc.js';
 import { BASELINE, BUILTIN_WORKOUTS } from './exercises.js';
-import { FORMS, CUSTOM, formById, formFits, normalizeItem, itemLabel, packWorkout, encodeWorkout, decodeWorkout } from './schemes.js';
+import { FORMS, CUSTOM, formById, formFits, normalizeItem, itemLabel, buildTarget, prefillSets, autoKg, packWorkout, encodeWorkout, decodeWorkout } from './schemes.js';
 
 /** De oefeningen van een workout als [{ exerciseId, form, reps }] (form null = geen doel). */
 export function templateItems(t) {
@@ -16,9 +17,10 @@ export function templateItems(t) {
 /** Items zoals ze opgeslagen worden: alleen een eigen vorm/reps als die afwijkt van de workout. */
 function storeItems(items, workoutForm) {
   return items.map((i) => {
-    if (i.form === CUSTOM) return { exerciseId: i.exerciseId, form: CUSTOM, reps: i.reps.filter((r) => r > 0) };
-    if (i.form && i.form !== workoutForm) return { exerciseId: i.exerciseId, form: i.form };
-    return { exerciseId: i.exerciseId };
+    const kg = Array.isArray(i.kg) && i.kg.some((x) => x > 0) ? { kg: i.kg.map((x) => (x > 0 ? x : null)) } : {};
+    if (i.form === CUSTOM) return { exerciseId: i.exerciseId, form: CUSTOM, reps: i.reps.filter((r) => r > 0), ...kg };
+    if (i.form && i.form !== workoutForm) return { exerciseId: i.exerciseId, form: i.form, ...kg };
+    return { exerciseId: i.exerciseId, ...kg };
   });
 }
 
@@ -70,7 +72,7 @@ export async function viewWorkouts(ctx) {
   const own = templates.filter((t) => !t.builtin);
   const builtin = templates.filter((t) => t.builtin && t.id !== BASELINE.id);
   return h('div', { class: 'stack' },
-    h('a', { class: 'btn primary', href: '#/workout/nieuw' }, '+ Nieuwe workout'),
+    h('a', { class: 'btn primary', href: '#/oefeningen' }, '+ Nieuwe workout bouwen'),
     h('h2', {}, 'Mijn workouts'),
     own.length ? own.map((t) => workoutRow(t, ctx)) : h('p', { class: 'muted small flush' }, 'Nog geen eigen workouts. Maak er een, of kopieer een standaardworkout hieronder.'),
     h('h2', {}, 'Standaardworkouts'),
@@ -96,151 +98,299 @@ export function workoutRow(t, ctx, { compact = false } = {}) {
       t.builtin ? null : h('button', { class: 'icon', 'aria-label': `${t.name} delen`, onclick: () => openShare(t, ctx) }, '📤'),
       t.builtin ? null : h('a', { class: 'icon', href: `#/workout/${t.id}`, 'aria-label': `${t.name} bewerken` }, '✏️'),
     ),
-    h('button', { class: 'btn small', onclick: () => ctx.startSession(t) }, 'Start'),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn small grow', onclick: () => ctx.startSession(t) }, 'Start'),
+      compact ? null : h('button', { class: 'btn small ghost', onclick: () => ctx.openPlanSheet(null, { templateId: t.id }) }, 'Inplannen'),
+    ),
   );
 }
 
-// ---------- Bewerken ----------
+// ---------- Bouwen en bewerken ----------
+//
+// Een workout bouw je in twee stappen: kies eerst een trainingsvorm als lege huls, voeg dan
+// oefeningen toe. Elke oefening krijgt meteen de reps van de vorm en het gewicht dat daarbij
+// hoort volgens je (geschatte) 1RM. Reps en gewicht kun je per set aanpassen.
 
-export async function viewWorkoutEdit(id, ctx) {
-  const isNew = id === 'nieuw';
-  const existing = isNew ? null : await db.get('templates', id);
-  if (!isNew && !existing) {
-    location.hash = '#/workouts';
-    return h('div');
-  }
-  ctx.setTitle(isNew ? 'Nieuwe workout' : 'Workout bewerken');
-  const t = existing
-    ? { ...structuredClone(existing), form: existing.form ?? null }
-    : { id: db.newId(), userId: db.USER_ID, name: '', form: FORMS[0].id, items: [], createdAt: new Date().toISOString() };
-  // Werk-items: form null = volgt de vorm van de workout
-  let items = (t.items || []).map((i) => {
+const DRAFT_KEY = 'workoutDraft';
+
+/** Werkversie van een workout: items met form null volgen de vorm van de workout. */
+function workingItems(t) {
+  return (t.items || []).map((i) => {
     const n = normalizeItem(i, null);
-    return { ...n, form: n.form === t.form ? null : n.form };
+    return { ...n, form: n.form === t.form ? null : n.form, kg: n.kg ? [...n.kg] : [] };
   });
+}
 
+export async function loadDraft() {
+  const d = await db.get('meta', DRAFT_KEY);
+  return { name: d?.name ?? '', form: formById(d?.form) ? d.form : 'pyramid-3', items: Array.isArray(d?.items) ? d.items : [] };
+}
+
+export async function saveDraft(state) {
+  await db.put('meta', { key: DRAFT_KEY, name: state.name, form: state.form, items: state.items });
+}
+
+export async function addToDraft(exerciseId) {
+  const d = await loadDraft();
+  d.items.push({ exerciseId, form: null, reps: [], kg: [] });
+  await saveDraft(d);
+  return d;
+}
+
+/**
+ * De bouwer zelf. state: { name, form, items } (werk-items). Geeft { node, draw } terug.
+ * opts.onChange wordt na elke wijziging aangeroepen (bijv. om een concept te bewaren).
+ */
+export async function workoutBuilder(state, ctx, { onChange = () => {}, emptyHint = 'Nog geen oefeningen. Voeg er een toe: hij krijgt meteen de reps en gewichten van de gekozen vorm.' } = {}) {
+  const oneRM = await ctx.oneRMs();
   const isCardio = (exId) => ctx.ex(exId).metric === 'cardio';
-  const nameIn = h('input', { type: 'text', value: t.name, placeholder: 'Bijv. Push, Benen, Full body A' });
-  const formList = h('div', { class: 'form-list' });
+  const isTime = (exId) => ['time', 'cardio'].includes(ctx.ex(exId).metric);
+  const changed = () => onChange(state);
   const list = h('div', { class: 'stack tight' });
+  const formInfo = h('p', { class: 'muted small flush' });
 
-  function drawForms() {
-    fill(formList,
-      FORMS.map((f) =>
-        h('button', {
-          class: 'form-option' + (t.form === f.id ? ' chosen' : ''),
-          type: 'button',
-          'aria-pressed': String(t.form === f.id),
-          onclick: () => { t.form = f.id; drawForms(); draw(); },
-        },
-          h('span', { class: 'strong' }, f.name),
-          h('span', { class: 'muted small' }, f.description),
-          h('span', { class: 'small form-preview' }, itemLabel({ form: f.id })),
-        ),
-      ),
-    );
-  }
+  const formSel = h('select', {
+    'aria-label': 'Trainingsvorm',
+    onchange: (e) => {
+      state.form = e.target.value;
+      // Oefeningen die de vorm volgen krijgen de nieuwe reps en automatische gewichten
+      for (const it of state.items) if (!it.form) it.kg = [];
+      drawForm();
+      draw();
+      changed();
+    },
+  },
+    h('optgroup', { label: 'Kracht' }, FORMS.filter((f) => !f.cardio).map((f) => h('option', { value: f.id, selected: state.form === f.id }, `${f.name} · ${itemLabel({ form: f.id }).replace(`${f.name} `, '').replace(/^\(|\)$/g, '')}`))),
+    h('optgroup', { label: 'Conditie' }, FORMS.filter((f) => f.cardio).map((f) => h('option', { value: f.id, selected: state.form === f.id }, f.name))),
+  );
+  const drawForm = () => { formInfo.textContent = formById(state.form)?.description ?? ''; };
 
-  function formSelect(item) {
-    const current = item.form ?? '';
+  function itemFormSelect(item) {
     const cardio = isCardio(item.exerciseId);
-    const wf = formById(t.form);
+    const wf = formById(state.form);
     return h('select', {
       'aria-label': 'Vorm voor deze oefening',
       onchange: (e) => {
         const v = e.target.value;
         item.form = v || null;
+        item.kg = [];
         if (v === CUSTOM && !item.reps.length) {
-          const base = formById(t.form)?.build();
-          item.reps = base?.sets?.length ? base.sets.map((x) => x.reps || 10) : [10, 10, 10];
+          const base = formById(state.form)?.build();
+          item.reps = base?.sets?.length ? base.sets.map((x) => x.reps || x.load || 10) : [10, 10, 10];
         }
         draw();
+        changed();
       },
     },
-      h('option', { value: '', selected: current === '' }, wf && formFits(wf.id, cardio) ? `Vorm van de workout (${wf.name})` : 'Geen doel (vrij loggen)'),
-      FORMS.filter((f) => formFits(f.id, cardio)).map((f) => h('option', { value: f.id, selected: current === f.id }, f.name)),
-      cardio ? null : h('option', { value: CUSTOM, selected: current === CUSTOM }, 'Eigen reps per set'),
+      h('option', { value: '', selected: !item.form }, wf && formFits(wf.id, cardio) ? `Vorm van de workout (${wf.name})` : 'Geen doel (vrij loggen)'),
+      FORMS.filter((f) => formFits(f.id, cardio)).map((f) => h('option', { value: f.id, selected: item.form === f.id }, f.name)),
+      cardio ? null : h('option', { value: CUSTOM, selected: item.form === CUSTOM }, 'Eigen reps per set'),
     );
   }
 
-  function customReps(item) {
-    return h('div', { class: 'set-targets' },
-      item.reps.map((r, j) =>
-        h('label', { class: 'set-target' },
-          h('span', { class: 'muted small' }, `Set ${j + 1}`),
-          h('input', {
-            type: 'number', inputmode: 'numeric', min: 1, step: 1, value: r, 'aria-label': `Set ${j + 1} reps`,
-            oninput: (e) => { item.reps[j] = Number(e.target.value) || 0; },
-          }),
+  /** Set-tabel met reps en gewicht, vooringevuld uit de vorm en je 1RM. */
+  function setTable(item, target, rm) {
+    const time = isTime(item.exerciseId);
+    const step = rm?.source === 'profile' ? 2.5 : 0.5;
+    const rows = prefillSets(target, time ? null : rm?.e1rm, step);
+    // Reps aanpassen maakt er "eigen reps per set" van; de gewichten blijven automatisch tenzij je ze zelf zet.
+    const toCustom = () => {
+      if (item.form === CUSTOM) return;
+      item.form = CUSTOM;
+      item.reps = rows.map((r) => r.reps || r.load || 10);
+    };
+    const kgIn = (r, j) =>
+      h('input', {
+        type: 'number', inputmode: 'decimal', step: 'any', min: 0,
+        value: r.own ? r.kg : r.auto ?? '',
+        placeholder: time ? '–' : 'kg',
+        class: r.own ? 'own' : '',
+        'aria-label': `Set ${j + 1} gewicht`,
+        onfocus: (e) => e.target.select(),
+        onchange: (e) => {
+          const v = Number(e.target.value);
+          item.kg = rows.map((x, k) => (k === j ? (v > 0 && v !== x.auto ? v : null) : item.kg?.[k] ?? null));
+          draw();
+          changed();
+        },
+      });
+    return h('table', { class: 'sets plan' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Set'), h('th', {}, time ? 'sec' : 'reps'), h('th', {}, time ? '' : 'kg'))),
+      h('tbody', {},
+        rows.map((r, j) =>
+          h('tr', {},
+            h('td', { class: 'muted' }, String(j + 1)),
+            h('td', {}, h('input', {
+              type: r.amrap ? 'text' : 'number', inputmode: 'numeric', min: 1, step: 1,
+              value: r.amrap ? (r.reps ? `${r.reps}+` : 'max') : r.reps ?? '',
+              'aria-label': `Set ${j + 1} reps`,
+              onfocus: (e) => e.target.select(),
+              onchange: (e) => {
+                toCustom();
+                item.reps[j] = Math.max(1, parseInt(e.target.value, 10) || item.reps[j] || 10);
+                draw();
+                changed();
+              },
+            })),
+            h('td', {}, time ? null : kgIn(r, j)),
+          ),
         ),
       ),
-      h('div', { class: 'set-target-btns' },
-        h('button', { class: 'icon', type: 'button', 'aria-label': 'Set toevoegen', onclick: () => { item.reps.push(item.reps[item.reps.length - 1] || 10); draw(); } }, '＋'),
-        item.reps.length > 1 ? h('button', { class: 'icon', type: 'button', 'aria-label': 'Laatste set weghalen', onclick: () => { item.reps.pop(); draw(); } }, '－') : null,
-      ),
     );
+  }
+
+  function itemBody(item) {
+    const cardio = isCardio(item.exerciseId);
+    const target = buildTarget(item, state.form, { cardio, rng: () => 0.5 });
+    const f = formById(target?.form);
+    const rm = isTime(item.exerciseId) ? null : oneRM(item.exerciseId);
+    const rmNote = isTime(item.exerciseId)
+      ? null
+      : rm
+        ? h('div', { class: 'muted small' }, `Gewicht uit je 1RM ≈ ${fmt(rm.e1rm)} kg (${rm.source === 'profile' ? 'geschat uit je profiel' : `training van ${fmtDate(rm.date, { day: 'numeric', month: 'short' })}`}). Automatische gewichten rekent de app bij elke training opnieuw uit je nieuwste 1RM; een gewicht dat je zelf invult (oranje rand) blijft staan.`)
+        : h('div', { class: 'muted small' }, 'Nog geen 1RM bekend: vul zelf een gewicht in, of laat het leeg en kies het tijdens de training.');
+    if (!target) return [h('div', { class: 'muted small' }, 'Geen doel: vrij loggen.')];
+    if (target.cardio) return [h('div', { class: 'small' }, `${target.cardio.blocks.join(' · ')} (${target.cardio.minutes} min)`)];
+    if (f?.random) {
+      return [h('div', { class: 'small' }, `${f.description}`), h('div', { class: 'muted small' }, 'De reps en gewichten worden bij de start van elke training bepaald.')];
+    }
+    if (target.total) {
+      const kg = autoKg({ load: target.load }, rm?.e1rm, rm?.source === 'profile' ? 2.5 : 0.5);
+      return [h('div', { class: 'small' }, `${target.total} reps totaal met je ${target.load}RM${kg ? `: ≈ ${fmt(kg)} kg` : ''}`), rmNote];
+    }
+    return [
+      setTable(item, target, rm),
+      h('div', { class: 'row set-target-btns' },
+        h('button', { class: 'btn small ghost', type: 'button', onclick: () => {
+          if (item.form !== CUSTOM) { item.form = CUSTOM; item.reps = target.sets.map((x) => x.reps || x.load || 10); }
+          item.reps.push(item.reps[item.reps.length - 1] || 10);
+          draw(); changed();
+        } }, '+ Set'),
+        target.sets.length > 1 ? h('button', { class: 'btn small ghost', type: 'button', onclick: () => {
+          if (item.form !== CUSTOM) { item.form = CUSTOM; item.reps = target.sets.map((x) => x.reps || x.load || 10); }
+          item.reps.pop();
+          item.kg = (item.kg || []).slice(0, item.reps.length);
+          draw(); changed();
+        } }, '− Set') : null,
+        item.kg?.some((x) => x) ? h('button', { class: 'btn small ghost', type: 'button', onclick: () => { item.kg = []; draw(); changed(); } }, 'Gewichten automatisch') : null,
+      ),
+      rmNote,
+    ];
   }
 
   function draw() {
     fill(list,
-      items.map((item, i) =>
+      state.items.map((item, i) =>
         h('div', { class: 'card workout-item stack tight' },
           h('div', { class: 'row' },
-            h('div', { class: 'grow' },
-              h('div', { class: 'strong' }, ctx.ex(item.exerciseId).name),
-              item.form === CUSTOM ? null : h('div', { class: 'muted small' }, itemLabel(item, t.form, isCardio(item.exerciseId)) || 'Geen doel: vrij loggen'),
-            ),
-            h('button', { class: 'icon', 'aria-label': 'Omhoog', disabled: i === 0, onclick: () => { items.splice(i - 1, 0, items.splice(i, 1)[0]); draw(); } }, '↑'),
-            h('button', { class: 'icon', 'aria-label': 'Omlaag', disabled: i === items.length - 1, onclick: () => { items.splice(i + 1, 0, items.splice(i, 1)[0]); draw(); } }, '↓'),
-            h('button', { class: 'icon', 'aria-label': 'Verwijderen', onclick: () => { items.splice(i, 1); draw(); } }, '✕'),
+            h('div', { class: 'grow strong' }, ctx.ex(item.exerciseId).name),
+            h('button', { class: 'icon', type: 'button', 'aria-label': 'Omhoog', disabled: i === 0, onclick: () => { state.items.splice(i - 1, 0, state.items.splice(i, 1)[0]); draw(); changed(); } }, '↑'),
+            h('button', { class: 'icon', type: 'button', 'aria-label': 'Omlaag', disabled: i === state.items.length - 1, onclick: () => { state.items.splice(i + 1, 0, state.items.splice(i, 1)[0]); draw(); changed(); } }, '↓'),
+            h('button', { class: 'icon', type: 'button', 'aria-label': 'Verwijderen', onclick: () => { state.items.splice(i, 1); draw(); changed(); } }, '✕'),
           ),
-          formSelect(item),
-          item.form === CUSTOM ? customReps(item) : null,
+          itemFormSelect(item),
+          itemBody(item),
         ),
       ),
-      items.length ? null : h('p', { class: 'muted center small' }, 'Nog geen oefeningen. Elke oefening die je toevoegt krijgt de gekozen vorm.'),
+      state.items.length ? null : h('p', { class: 'muted center small' }, emptyHint),
     );
   }
-  drawForms();
+  drawForm();
   draw();
 
-  return h('div', { class: 'stack' },
-    h('label', { class: 'card' }, h('span', { class: 'muted small' }, 'Naam'), nameIn),
-    h('h2', {}, '1. Trainingsvorm'),
-    h('p', { class: 'muted small flush' }, 'Het gewicht per set rekent de app tijdens de training uit je eigen geschatte 1RM. Krachtvormen gelden voor krachtoefeningen, intervallen voor conditieapparaten.'),
-    formList,
-    h('h2', {}, '2. Oefeningen'),
+  const nameIn = h('input', { type: 'text', value: state.name, placeholder: 'Bijv. Benen piramide, Push A', oninput: (e) => { state.name = e.target.value; changed(); } });
+  const node = h('div', { class: 'stack builder' },
+    h('label', {}, h('span', { class: 'muted small' }, '1. Trainingsvorm'), formSel),
+    formInfo,
+    h('div', { class: 'muted small' }, '2. Oefeningen'),
     list,
+    h('button', { class: 'btn', type: 'button', onclick: () => ctx.openPicker((exId) => { state.items.push({ exerciseId: exId, form: null, reps: [], kg: [] }); draw(); changed(); }) }, '+ Oefening toevoegen'),
+    h('label', {}, h('span', { class: 'muted small' }, '3. Naam'), nameIn),
+  );
+  return { node, draw, nameIn };
+}
+
+/** Controleer en bewaar een workout uit de bouwer. Geeft de opgeslagen workout, of null. */
+async function saveFromBuilder(state, base) {
+  const name = state.name.trim();
+  if (!name) { toast('Geef de workout een naam.'); return null; }
+  if (!state.items.length) { toast('Voeg minstens één oefening toe.'); return null; }
+  const t = {
+    ...(base || { id: db.newId(), userId: db.USER_ID, createdAt: new Date().toISOString() }),
+    name,
+    form: state.form,
+    items: storeItems(state.items, state.form),
+    updatedAt: new Date().toISOString(),
+  };
+  await db.put('templates', t);
+  return t;
+}
+
+/** Bouwer als kaart bovenaan het tabblad Oefeningen, met een bewaard concept. */
+export async function builderCard(ctx) {
+  const state = await loadDraft();
+  const b = await workoutBuilder(state, ctx, {
+    onChange: () => saveDraft(state),
+    emptyHint: 'Kies hierboven een vorm en voeg oefeningen toe, hier of met ＋ in de lijst hieronder.',
+  });
+  const finish = async (plan) => {
+    const t = await saveFromBuilder(state, null);
+    if (!t) return;
+    await db.del('meta', DRAFT_KEY);
+    toast(`Workout "${t.name}" opgeslagen`);
+    if (plan) ctx.openPlanSheet(null, { templateId: t.id, onDone: () => ctx.render() });
+    else ctx.render();
+  };
+  return h('section', { class: 'card stack', id: 'builder' },
+    h('div', { class: 'row' },
+      h('h2', { class: 'grow flush' }, 'Workout bouwen'),
+      state.items.length || state.name
+        ? h('button', { class: 'btn small ghost', onclick: async () => { if (!confirm('Concept leegmaken?')) return; await db.del('meta', DRAFT_KEY); ctx.render(); } }, 'Leegmaken')
+        : null,
+    ),
+    b.node,
+    h('div', { class: 'row' },
+      h('button', { class: 'btn grow', onclick: () => finish(false) }, 'Opslaan'),
+      h('button', { class: 'btn primary grow', onclick: () => finish(true) }, 'Opslaan en inplannen'),
+    ),
+  );
+}
+
+/** Een bestaande workout bewerken, met dezelfde bouwer. */
+export async function viewWorkoutEdit(id, ctx) {
+  if (id === 'nieuw') {
+    location.hash = '#/oefeningen';
+    return h('div');
+  }
+  const existing = await db.get('templates', id);
+  if (!existing) {
+    location.hash = '#/workouts';
+    return h('div');
+  }
+  ctx.setTitle('Workout bewerken');
+  const state = { name: existing.name, form: existing.form ?? 'straight-3', items: workingItems(existing) };
+  const b = await workoutBuilder(state, ctx);
+  const save = async (plan) => {
+    const t = await saveFromBuilder(state, existing);
+    if (!t) return;
+    toast('Workout opgeslagen');
+    if (plan) ctx.openPlanSheet(null, { templateId: t.id, onDone: () => (location.hash = '#/agenda') });
+    else location.hash = '#/workouts';
+  };
+  return h('div', { class: 'stack' },
+    h('div', { class: 'card' }, b.node),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn grow', onclick: () => save(false) }, 'Opslaan'),
+      h('button', { class: 'btn primary grow', onclick: () => save(true) }, 'Opslaan en inplannen'),
+    ),
     h('button', {
-      class: 'btn',
-      onclick: () => ctx.openPicker((exId) => {
-        items.push({ exerciseId: exId, form: null, reps: [] });
-        draw();
-      }),
-    }, '+ Oefening toevoegen'),
-    h('button', {
-      class: 'btn primary',
+      class: 'btn danger ghost',
       onclick: async () => {
-        t.name = nameIn.value.trim();
-        if (!t.name) return toast('Geef de workout een naam.');
-        if (!items.length) return toast('Voeg minstens één oefening toe.');
-        t.items = storeItems(items, t.form);
-        t.updatedAt = new Date().toISOString();
-        await db.put('templates', t);
-        toast('Workout opgeslagen');
+        if (!confirm(`Workout "${existing.name}" verwijderen? Gelogde trainingen blijven staan.`)) return;
+        await db.del('templates', existing.id);
         location.hash = '#/workouts';
       },
-    }, 'Opslaan'),
-    isNew
-      ? null
-      : h('button', {
-          class: 'btn danger ghost',
-          onclick: async () => {
-            if (!confirm(`Workout "${t.name}" verwijderen? Gelogde trainingen blijven staan.`)) return;
-            await db.del('templates', t.id);
-            location.hash = '#/workouts';
-          },
-        }, 'Workout verwijderen'),
+    }, 'Workout verwijderen'),
   );
 }
 

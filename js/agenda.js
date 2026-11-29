@@ -2,7 +2,20 @@
 // Een geplande training telt pas als gedaan wanneer er echt sets voor gelogd zijn.
 import * as db from './db.js';
 import { h, fill, todayISO, fmtDate, sortSessions, toast } from './ui.js';
-import { allTemplates } from './workouts.js';
+import { allTemplates, templateItems } from './workouts.js';
+import { buildTarget, prefillSets, schemeLabel, setLabel as goalSetLabel } from './schemes.js';
+import { fmt } from './calc.js';
+import { planDates, weekdayOf } from './planning.js';
+
+// Keuzes voor oplopende gewichten over een periode.
+export const PROGRESSIONS = [
+  { id: 'none', label: 'Niet: volg mijn laatste training', rate: 0 },
+  { id: 'w05', label: '0,5% per week', rate: 0.005, per: 'week' },
+  { id: 'w1', label: '1% per week', rate: 0.01, per: 'week' },
+  { id: 'w2', label: '2% per week', rate: 0.02, per: 'week' },
+  { id: 's05', label: '0,5% per training', rate: 0.005, per: 'session' },
+  { id: 's1', label: '1% per training', rate: 0.01, per: 'session' },
+];
 
 let month = null; // 'YYYY-MM'
 let selected = null; // 'YYYY-MM-DD'
@@ -10,11 +23,6 @@ let selected = null; // 'YYYY-MM-DD'
 const pad = (n) => String(n).padStart(2, '0');
 const iso = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
 
-function addDays(isoDate, days) {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
-}
 
 /**
  * Status van een planning: 'done' (gelogd), 'missed' (datum voorbij, niet gelogd) of 'planned'.
@@ -161,53 +169,137 @@ export async function viewAgenda(ctx) {
   );
 }
 
-async function openPlanSheet(date, ctx) {
+/**
+ * Een workout inplannen: eenmalig, of wekelijks op gekozen dagen voor een aantal weken.
+ * opts.templateId kiest de workout vooraf (dan zie je alleen die), opts.onDone na het plannen.
+ */
+export async function openPlanSheet(date, ctx, { templateId: preset = null, onDone = null } = {}) {
   const templates = await allTemplates();
   const close = () => overlay.remove();
-  let templateId = templates[0]?.id;
-  const dateIn = h('input', { type: 'date', value: date });
-  const repeatSel = h('select', {},
-    h('option', { value: '1' }, 'Eenmalig'),
-    [4, 8, 12].map((n) => h('option', { value: String(n) }, `Wekelijks, ${n} weken`)),
+  let templateId = preset ?? templates[0]?.id;
+  const start = date || todayISO();
+  const days = new Set([weekdayOf(start)]);
+  let weekly = !!preset;
+  const dateIn = h('input', { type: 'date', value: start, onchange: () => { if (days.size === 1) { days.clear(); days.add(weekdayOf(dateIn.value)); } drawRepeat(); } });
+  const weeksIn = h('input', { type: 'number', inputmode: 'numeric', min: 1, max: 52, step: 1, value: 8, oninput: () => drawSummary() });
+  const repeatSel = h('select', { onchange: (e) => { weekly = e.target.value === 'weekly'; drawRepeat(); } },
+    h('option', { value: 'once', selected: !weekly }, 'Eenmalig'),
+    h('option', { value: 'weekly', selected: weekly }, 'Wekelijks, over een periode'),
   );
+  const repeatBox = h('div', { class: 'stack tight' });
+  // Oplopende gewichten: startpunt (1RM) per krachtoefening, en de stijging.
+  const oneRM = await ctx.oneRMs();
+  let progression = 'w1';
+  const bases = new Map();
+  const progBox = h('div', { class: 'stack tight' });
+  const strengthItems = (t) => (t ? templateItems(t).filter((i) => !['time', 'cardio'].includes(ctx.ex(i.exerciseId).metric)) : []);
+  const drawProg = () => {
+    const t = templates.find((x) => x.id === templateId);
+    const items = strengthItems(t);
+    const p = PROGRESSIONS.find((x) => x.id === progression);
+    fill(progBox, !weekly || !items.length ? [] : [
+      h('label', {}, h('span', { class: 'muted small' }, 'Gewicht laten oplopen'),
+        h('select', { onchange: (e) => { progression = e.target.value; drawProg(); } },
+          PROGRESSIONS.map((x) => h('option', { value: x.id, selected: x.id === progression }, x.label)))),
+      p.rate
+        ? [
+            h('p', { class: 'muted small flush' }, 'Startpunt per oefening (je 1RM nu). Het geplande gewicht stijgt elke ' + (p.per === 'week' ? 'week' : 'training') + ' een beetje en zakt nooit door een mindere dag. Haal je meer dan gepland, dan gaat de lijn vanaf daar verder.'),
+            items.map((it) => {
+              const exId = it.exerciseId;
+              if (!bases.has(exId)) bases.set(exId, oneRM(exId)?.e1rm ? Math.round(oneRM(exId).e1rm * 10) / 10 : null);
+              const target = buildTarget(it, t.form, { rng: () => 0.5 });
+              const hint = h('div', { class: 'muted small' });
+              const drawHint = () => {
+                const rows = prefillSets(target, bases.get(exId), 0.5);
+                hint.textContent = !rows.length ? '' : rows.some((r) => r.kg)
+                  ? `Eerste training: ${schemeLabel(rows.map((r) => goalSetLabel(r)))} met ${rows.map((r) => (r.kg ? fmt(r.kg) : '?')).join(' · ')} kg`
+                  : 'Nog geen 1RM: dan begint de lijn bij je eerste training.';
+              };
+              drawHint();
+              return h('div', { class: 'card stack tight' },
+                h('div', { class: 'row' },
+                  h('div', { class: 'grow strong small' }, ctx.ex(exId).name),
+                  h('label', { class: 'row base-1rm' }, h('span', { class: 'muted small' }, '1RM'),
+                    h('input', { type: 'number', inputmode: 'decimal', step: 'any', min: 0, value: bases.get(exId) ?? '', placeholder: 'kg',
+                      oninput: (e) => { bases.set(exId, Number(e.target.value) > 0 ? Number(e.target.value) : null); drawHint(); } })),
+                ),
+                hint,
+              );
+            }),
+          ]
+        : null,
+    ]);
+  };
+  const summary = h('p', { class: 'muted small flush' });
+  const dates = () => (weekly ? planDates(dateIn.value, [...days], weeksIn.value) : dateIn.value ? [dateIn.value] : []);
+
+  const drawSummary = () => {
+    const d = dates();
+    summary.textContent = !d.length
+      ? 'Kies minstens één dag.'
+      : d.length === 1
+        ? `1 training op ${fmtDate(d[0], { weekday: 'long', day: 'numeric', month: 'long' })}.`
+        : `${d.length} trainingen, van ${fmtDate(d[0], { day: 'numeric', month: 'short' })} t/m ${fmtDate(d[d.length - 1], { day: 'numeric', month: 'short', year: 'numeric' })}.`;
+  };
+  const drawRepeat = () => {
+    drawProg();
+    fill(repeatBox, weekly
+      ? [
+          h('div', {}, h('span', { class: 'muted small' }, 'Op'),
+            h('div', { class: 'chips' }, ['ma', 'di', 'wo', 'do', 'vr', 'za', 'zo'].map((label, d) =>
+              h('button', { class: 'chip' + (days.has(d) ? ' active' : ''), type: 'button', 'aria-pressed': String(days.has(d)), onclick: () => { days.has(d) ? days.delete(d) : days.add(d); drawRepeat(); } }, label)))),
+          h('label', {}, h('span', { class: 'muted small' }, 'Aantal weken'), weeksIn),
+        ]
+      : []);
+    drawSummary();
+  };
+
   const list = h('div', { class: 'stack tight' });
   const draw = () =>
-    fill(list, 
+    fill(list,
       ...templates.map((t) =>
-        h('button', { class: 'picker-item' + (t.id === templateId ? ' chosen' : ''), type: 'button', onclick: () => { templateId = t.id; draw(); } },
+        h('button', { class: 'picker-item' + (t.id === templateId ? ' chosen' : ''), type: 'button', onclick: () => { templateId = t.id; bases.clear(); draw(); drawProg(); } },
           h('span', {}, t.name),
           h('span', { class: 'muted small' }, `${(t.items || t.exerciseIds).length === 1 ? '1 oefening' : `${(t.items || t.exerciseIds).length} oefeningen`}`),
         ),
       ),
     );
   draw();
+  drawRepeat();
+  const chosen = templates.find((t) => t.id === preset);
 
   const overlay = h('div', { class: 'overlay' },
     h('div', { class: 'sheet' },
-      h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Workout plannen'), h('button', { class: 'icon', onclick: close, 'aria-label': 'Sluiten' }, '✕')),
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, chosen ? `"${chosen.name}" inplannen` : 'Workout plannen'), h('button', { class: 'icon', onclick: close, 'aria-label': 'Sluiten' }, '✕')),
       h('div', { class: 'sheet-scroll stack' },
-        templates.length > 1 ? null : h('p', { class: 'muted small flush' }, 'Maak eerst een eigen workout via Training → Workouts beheren.'),
-        list,
-        h('label', {}, h('span', { class: 'muted small' }, 'Datum'), dateIn),
+        chosen ? null : list,
+        h('label', {}, h('span', { class: 'muted small' }, weekly ? 'Vanaf' : 'Datum'), dateIn),
         h('label', {}, h('span', { class: 'muted small' }, 'Herhalen'), repeatSel),
+        repeatBox,
+        progBox,
+        summary,
         h('button', {
           class: 'btn primary',
           onclick: async () => {
-            if (!templateId || !dateIn.value) return;
-            const n = Number(repeatSel.value);
-            for (let i = 0; i < n; i++) {
-              await db.put('plans', {
-                id: db.newId(),
-                userId: db.USER_ID,
-                date: addDays(dateIn.value, i * 7),
-                templateId,
-                sessionId: null,
-                note: '',
+            const d = dates();
+            if (!templateId || !d.length) return;
+            const p = PROGRESSIONS.find((x) => x.id === progression);
+            let cycleId = null;
+            if (weekly && p.rate && strengthItems(templates.find((x) => x.id === templateId)).length) {
+              cycleId = db.newId();
+              await db.put('meta', {
+                key: `cycle:${cycleId}`, id: cycleId, userId: db.USER_ID, templateId,
+                start: d[0], rate: p.rate, per: p.per, base: Object.fromEntries([...bases].filter(([, v]) => v > 0)),
+                createdAt: new Date().toISOString(),
               });
             }
+            for (const date of d) {
+              await db.put('plans', { id: db.newId(), userId: db.USER_ID, date, templateId, sessionId: null, note: '', ...(cycleId ? { cycleId } : {}) });
+            }
             close();
-            toast(n > 1 ? `${n} trainingen gepland` : 'Training gepland');
-            ctx.render();
+            toast(d.length > 1 ? `${d.length} trainingen gepland` : 'Training gepland');
+            if (onDone) onDone();
+            else ctx.render();
           },
         }, 'Plannen'),
       ),
@@ -215,4 +307,3 @@ async function openPlanSheet(date, ctx) {
   );
   document.body.append(overlay);
 }
-
